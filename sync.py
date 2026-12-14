@@ -131,7 +131,43 @@ def is_sendable(doc: dict) -> bool:
     return source.startswith(("http://", "https://"))
 
 
-def send_to_instapaper(username: str, password: str, url: str, title: str) -> int:
+def bookmark_id_from_response(body: bytes) -> int | None:
+    """Find the bookmark ID in an Instapaper add response, if there is one."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        if isinstance(data.get("bookmark"), dict):
+            data = data["bookmark"]
+        elif isinstance(data.get("bookmarks"), list):
+            data = data["bookmarks"]
+    if isinstance(data, list):
+        # API 1.1 style: a list of objects, one with type "bookmark".
+        data = next((d for d in data if isinstance(d, dict)
+                     and d.get("type", "bookmark") == "bookmark"), None)
+    if not isinstance(data, dict):
+        return None
+    for key in ("id", "bookmark_id"):
+        value = data.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def response_shape(body: bytes) -> str:
+    """Describe a response by its top-level keys only, never its content."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return "not JSON"
+    if isinstance(data, dict):
+        return "keys " + ", ".join(sorted(data)) if data else "empty object"
+    return type(data).__name__
+
+
+def send_to_instapaper(username: str, password: str, url: str, title: str) -> tuple[int, int | None]:
+    """Return the status (201 on success) and the bookmark ID, if Instapaper sent one."""
     token = os.environ.get("INSTAPAPER_ACCESS_TOKEN", "")
     if token:
         req = urllib.request.Request(
@@ -140,8 +176,14 @@ def send_to_instapaper(username: str, password: str, url: str, title: str) -> in
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             method="POST",
         )
-        status, _, _ = http(req)
-        return 201 if status == 200 else status
+        status, _, body = http(req)
+        if status != 200:
+            return status, None
+        bookmark_id = bookmark_id_from_response(body)
+        if bookmark_id is None:
+            print(f"  note: no bookmark ID in Instapaper's response ({response_shape(body)}); "
+                  "linking by URL instead.")
+        return 201, bookmark_id
     auth = base64.b64encode(f"{username}:{password}".encode()).decode()
     form = {"url": url}
     if title:
@@ -153,7 +195,18 @@ def send_to_instapaper(username: str, password: str, url: str, title: str) -> in
         method="POST",
     )
     status, _, _ = http(req)
-    return status
+    return status, None
+
+
+def find_bookmark(item: dict, by_id: dict, by_url: dict) -> dict | None:
+    """Find a synced item's bookmark: by stored ID if known, else by URL.
+
+    A stored ID wins, because Instapaper may save a different URL than the
+    one sent, and a URL may be deleted and saved again under a new ID.
+    """
+    if item.get("instapaper_id") is not None:
+        return by_id.get(item["instapaper_id"])
+    return by_url.get(item.get("url"))
 
 
 def sync_archives(token: str, state: dict, dry_run: bool = False) -> int:
@@ -162,7 +215,7 @@ def sync_archives(token: str, state: dict, dry_run: bool = False) -> int:
     if not ip_token:
         print("Archive sync skipped: INSTAPAPER_ACCESS_TOKEN is not set.")
         return 0
-    archived_urls = set()
+    archived_by_id, archived_by_url = {}, {}
     offset = 0
     while True:
         query = urllib.parse.urlencode({"section": "archive", "limit": 500, "offset": offset})
@@ -174,14 +227,20 @@ def sync_archives(token: str, state: dict, dry_run: bool = False) -> int:
         if status != 200:
             raise FatalError(f"Instapaper archive list failed: HTTP {status}")
         bookmarks = json.loads(body)["bookmarks"]
-        archived_urls.update(b["url"] for b in bookmarks if b.get("archived") and b.get("url"))
+        for b in bookmarks:
+            if b.get("archived"):
+                archived_by_id[b["id"]] = b
+                if b.get("url"):
+                    archived_by_url[b["url"]] = b
         if len(bookmarks) < 500:
             break
         offset += len(bookmarks)
 
     failed = archived = 0
     for doc_id, item in state["synced"].items():
-        if item.get("deleted_in_reader_at") or item.get("marked_only") or item.get("archived_in_reader_at") or item.get("url") not in archived_urls:
+        if item.get("deleted_in_reader_at") or item.get("marked_only") or item.get("archived_in_reader_at"):
+            continue
+        if not find_bookmark(item, archived_by_id, archived_by_url):
             continue
         if dry_run:
             print(f"  would archive in Reader: {item.get('title') or item['url']}")
@@ -200,6 +259,12 @@ def sync_archives(token: str, state: dict, dry_run: bool = False) -> int:
             print(f"  archived in Reader: {item.get('title') or item['url']}")
         elif status in (401, 403):
             raise FatalError("Readwise rejected archive update authentication.")
+        elif status == 404:
+            # The Reader document was deleted outside this sync. Record it as
+            # gone so every sync path skips it, instead of failing every run.
+            item["deleted_in_reader_at"] = now_utc().isoformat(timespec="seconds")
+            save_state(state)
+            print(f"  gone from Reader, skipping from now on: {item.get('title') or item['url']}")
         else:
             failed += 1
             print(f"  archive failed (HTTP {status}), retry next run: {item.get('title') or item['url']}")
@@ -219,7 +284,7 @@ def sync_reader_archives(token: str, state: dict, dry_run: bool = False) -> int:
                   and not item.get("archived_in_instapaper_at")}
     if not candidates:
         return 0
-    by_url = {}
+    by_id, by_url = {}, {}
     offset = 0
     while True:
         query = urllib.parse.urlencode({"since": 1, "limit": 500, "offset": offset})
@@ -232,6 +297,7 @@ def sync_reader_archives(token: str, state: dict, dry_run: bool = False) -> int:
             raise FatalError(f"Instapaper bookmark list failed: HTTP {status}")
         page = json.loads(body)
         for bookmark in page["bookmarks"]:
+            by_id[bookmark["id"]] = bookmark
             if bookmark.get("url"):
                 by_url[bookmark["url"]] = bookmark
         count = len(page["bookmarks"]) + len(page.get("deleted_ids", []))
@@ -240,7 +306,7 @@ def sync_reader_archives(token: str, state: dict, dry_run: bool = False) -> int:
         offset += count
     failed = archived = 0
     for doc_id, item in candidates.items():
-        bookmark = by_url.get(item["url"])
+        bookmark = find_bookmark(item, by_id, by_url)
         if not bookmark:
             continue  # Deleted/missing bookmarks are never recreated.
         if dry_run:
@@ -276,7 +342,7 @@ def sync_likes_and_deletions(token: str, state: dict, dry_run: bool = False) -> 
     ip_token = os.environ.get("INSTAPAPER_ACCESS_TOKEN")
     if not ip_token:
         return 0
-    by_url, deleted_ids = {}, set()
+    by_id, by_url, deleted_ids = {}, {}, set()
     offset = 0
     while True:
         query = urllib.parse.urlencode({"since": 1, "limit": 500, "offset": offset})
@@ -288,6 +354,7 @@ def sync_likes_and_deletions(token: str, state: dict, dry_run: bool = False) -> 
             raise FatalError(f"Instapaper changes list failed: HTTP {status}")
         page = json.loads(body)
         for bookmark in page["bookmarks"]:
+            by_id[bookmark["id"]] = bookmark
             if bookmark.get("url"):
                 by_url[bookmark["url"]] = bookmark
         deleted_ids.update(page.get("deleted_ids", []))
@@ -299,16 +366,15 @@ def sync_likes_and_deletions(token: str, state: dict, dry_run: bool = False) -> 
     for doc_id, item in state["synced"].items():
         if item.get("marked_only") or item.get("deleted_in_reader_at"):
             continue
-        bookmark = by_url.get(item["url"])
         # Prefer the stored identity: a URL may have been deleted and saved again.
+        bookmark = find_bookmark(item, by_id, by_url)
         bookmark_id = item.get("instapaper_id")
         if bookmark_id is None and bookmark:
             bookmark_id = bookmark["id"]
             if not dry_run:
                 item["instapaper_id"] = bookmark_id
         deleting = bookmark_id is not None and bookmark_id in deleted_ids
-        liking = (bookmark and bookmark["id"] == bookmark_id
-                  and bookmark.get("liked") and not item.get("liked_in_reader_at"))
+        liking = (bookmark and bookmark.get("liked") and not item.get("liked_in_reader_at"))
         if not deleting and not liking:
             continue
         action = "delete" if deleting else "tag liked"
@@ -451,10 +517,10 @@ def main() -> int:
     failed = archive_failed
     for doc in pending:
         url, title = doc["source_url"], doc.get("title") or ""
-        status = send_to_instapaper(username, password, url, title)
+        status, bookmark_id = send_to_instapaper(username, password, url, title)
         if status == 201:
             sent += 1
-            record(doc)
+            record(doc, **({"instapaper_id": bookmark_id} if bookmark_id is not None else {}))
             save_state(state)
             print(f"  sent: {title or url}")
         elif status in (401, 403):
