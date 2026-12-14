@@ -1,4 +1,5 @@
 .env
+.DS_Store
 synced.json
 *.tmp
 *.log
